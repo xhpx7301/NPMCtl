@@ -407,11 +407,13 @@ adapt_file() {
     /^[[:space:]]*server[[:space:]]*\{/ {realip=0}
     {
       line=$0
-      if(enabled==1 && line ~ /^[[:space:]]*#?[[:space:]]*listen[[:space:]]+(443|\[::\]:443)([[:space:]]|;)/) {
+      if(enabled==1 && line ~ /^[[:space:]]*#?[[:space:]]*listen[[:space:]]+(443|\[::\]:443)([[:space:]]|;)/ && line !~ /[[:space:]](udp|quic)([[:space:]]|;)/) {
         print "# NPMCTL L4 ORIGINAL " line
         sub(/listen[[:space:]]+\[::\]:443/, "listen [::1]:8443", line)
         sub(/listen[[:space:]]+443/, "listen 127.0.0.1:8443", line)
-        sub(/;/, " proxy_protocol;", line)
+        if(line !~ /[[:space:]]proxy_protocol([[:space:]]|;)/) {
+          sub(/;/, " proxy_protocol;", line)
+        }
         print line
         if(!realip && line !~ /^[[:space:]]*#/) {
           print "# BEGIN NPMCTL L4 REALIP"
@@ -450,10 +452,14 @@ if [[ -f "$custom/stream.conf" ]]; then
   sed -i '\|^include /data/nginx/custom/npmctl-l4\.conf; # NPMCTL L4$|d' "$custom/stream.conf"
 fi
 if [[ "$enabled" == 1 ]]; then
+  rm -f -- /tmp/npmctl-l4-*.sock
   cp "$runtime/stream.conf" "$custom/npmctl-l4.conf"
+  if [[ -r /proc/net/if_inet6 ]] && grep -q . /proc/net/if_inet6 2>/dev/null && ! grep -Eq '^[[:space:]]*listen[[:space:]]+\[::\]:443;' "$custom/npmctl-l4.conf"; then
+    sed -i 's/^\([[:space:]]*listen 443;\)$/\1\n    listen [::]:443;/' "$custom/npmctl-l4.conf"
+  fi
   printf '\n%s\n' "$managed_include" >>"$custom/stream.conf"
 else
-  rm -f -- "$custom/npmctl-l4.conf"
+  rm -f -- "$custom/npmctl-l4.conf" /tmp/npmctl-l4-*.sock
 fi
 exec /init "$@"
 L4_ENTRYPOINT
@@ -718,6 +724,11 @@ services:
     image: ${NPM_IMAGE}
     container_name: nginx-proxy-manager
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     network_mode: host
     environment:
       DB_SQLITE_FILE: "/data/database.sqlite"
@@ -734,9 +745,14 @@ services:
     image: ${NPM_IMAGE}
     container_name: nginx-proxy-manager
     restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     ports:
       - "80:80"
-      - "81:81"
+      - "127.0.0.1:81:81"
       - "443:443"
     environment:
       DB_SQLITE_FILE: "/data/database.sqlite"
@@ -3192,7 +3208,7 @@ GUIDE
 }
 
 backup_data() {
-  local archive item
+  local archive item staging db_src
   local -a backup_items=()
   [[ -d "$INSTALL_DIR" ]] || { error '尚未创建 NPM 部署。'; return 1; }
   for item in data letsencrypt compose.yml .env l4; do
@@ -3202,7 +3218,28 @@ backup_data() {
   install -d -m 0750 "$BACKUP_DIR"
   archive="${BACKUP_DIR}/npmctl-data.$(timestamp).tar.gz"
   confirm_action "确认创建数据备份 ${archive}？" || { info '已取消。'; return 0; }
-  tar -C "$INSTALL_DIR" -czf "$archive" "${backup_items[@]}" && success "备份完成：${archive}" || { rm -f "$archive"; error '备份失败。'; return 1; }
+  staging="$(mktemp -d)" || return 1
+  db_src="${INSTALL_DIR}/data/database.sqlite"
+  if (
+    umask 077
+    for item in "${backup_items[@]}"; do
+      cp -a "${INSTALL_DIR}/${item}" "${staging}/${item}"
+    done
+    if [[ -f "$db_src" ]] && command -v sqlite3 >/dev/null 2>&1; then
+      rm -f -- "${staging}/data/database.sqlite" "${staging}/data/database.sqlite-wal" "${staging}/data/database.sqlite-shm"
+      sqlite3 "$db_src" ".timeout 10000" ".backup '${staging}/data/database.sqlite'"
+    fi
+    tar -C "$staging" -czf "$archive" "${backup_items[@]}"
+    chmod 0600 "$archive"
+  ); then
+    rm -rf -- "$staging"
+    success "备份完成：${archive}"
+  else
+    rm -rf -- "$staging"
+    rm -f -- "$archive"
+    error '备份失败。'
+    return 1
+  fi
 }
 
 uninstall_menu() {
