@@ -16,6 +16,7 @@ class L4Tests(unittest.TestCase):
         for name, path in {
             "INSTALL_DIR": self.root / "deployment",
             "BACKUP_DIR": self.root / "backups",
+            "MANAGER_DIR": self.root / "manager",
         }.items():
             import re
             source = re.sub(rf'^readonly {name}=.*$', f'readonly {name}="{path}"', source, flags=re.M)
