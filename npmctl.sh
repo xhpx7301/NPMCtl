@@ -5,6 +5,7 @@
 
 set -uo pipefail
 
+# shellcheck disable=SC2034
 readonly PROJECT_NAME="NPMCtl"
 readonly MANAGER_VERSION="1.5.5"
 readonly MANAGER_SOURCE_URL="${NPMCTL_SOURCE_URL:-https://raw.githubusercontent.com/xhpx7301/NPMCtl/main/npmctl.sh}"
@@ -101,7 +102,8 @@ update_manager() {
   else
     rm -f "$temp_file"; error '需要 curl 或 wget 才能更新。'; return 1
   fi
-  if ! grep -Fq 'readonly PROJECT_NAME="NPMCtl"' "$temp_file" || ! bash -n "$temp_file"; then
+  if ! grep -Fq '# shellcheck disable=SC2034
+readonly PROJECT_NAME="NPMCtl"' "$temp_file" || ! bash -n "$temp_file"; then
     rm -f "$temp_file"; error '下载的脚本校验失败。'; return 1
   fi
   new_version="$(sed -n 's/^readonly MANAGER_VERSION="\([^"]*\)"$/\1/p' "$temp_file" | head -n 1)"
@@ -2938,7 +2940,7 @@ show_docker_mapping_plan() {
   local current_host_ip="$4"
   local host_port="$5"
   local mode bind_host internal_port project service workdir config_files auto_apply_answer
-  local compat_target compat_container_id compat_container_name compat_network compat_gateway compat_gateway_display manual_container selection i preferred_index
+  local compat_target compat_container_name compat_network compat_gateway compat_gateway_display manual_container selection i preferred_index
   local -a compat_targets
 
   internal_port="${container_port%/tcp}"
@@ -2949,7 +2951,7 @@ show_docker_mapping_plan() {
   mapfile -t compat_targets < <(find_npm_gateway_targets)
   compat_gateway_display="<选择后确定>"
   if (( ${#compat_targets[@]} == 1 )); then
-    IFS=$'\t' read -r compat_container_id compat_container_name compat_network compat_gateway <<< "${compat_targets[0]}"
+    IFS=$'\t' read -r _ compat_container_name compat_network compat_gateway <<< "${compat_targets[0]}"
     if [[ "$compat_network" == bridge* ]]; then
       compat_gateway_display="$compat_gateway（Docker 系统默认 bridge）"
     else
@@ -2957,7 +2959,7 @@ show_docker_mapping_plan() {
     fi
   elif (( ${#compat_targets[@]} > 1 )); then
     compat_target="$(preferred_npm_gateway_target "${compat_targets[@]}")"
-    IFS=$'\t' read -r compat_container_id compat_container_name compat_network compat_gateway <<< "$compat_target"
+    IFS=$'\t' read -r _ compat_container_name compat_network compat_gateway <<< "$compat_target"
     compat_gateway_display="$compat_gateway（默认；检测到 ${#compat_targets[@]} 个网关）"
   fi
 
@@ -2999,10 +3001,10 @@ show_docker_mapping_plan() {
       else
         preferred_index=1
         compat_target="$(preferred_npm_gateway_target "${compat_targets[@]}")"
-        IFS=$'\t' read -r compat_container_id compat_container_name compat_network compat_gateway <<< "$compat_target"
+        IFS=$'\t' read -r _ compat_container_name compat_network compat_gateway <<< "$compat_target"
         printf '\n检测到多个 NPM Docker 网络网关（回车使用推荐项）：\n'
         for ((i = 0; i < ${#compat_targets[@]}; i++)); do
-          IFS=$'\t' read -r compat_container_id compat_container_name compat_network compat_gateway <<< "${compat_targets[$i]}"
+          IFS=$'\t' read -r _ compat_container_name compat_network compat_gateway <<< "${compat_targets[$i]}"
           if [[ "${compat_targets[$i]}" == "$compat_target" ]]; then
             preferred_index=$((i + 1))
           if [[ "$compat_network" == bridge* ]]; then
@@ -3026,7 +3028,7 @@ show_docker_mapping_plan() {
         fi
         compat_target="${compat_targets[$((selection - 1))]}"
       fi
-      IFS=$'\t' read -r compat_container_id compat_container_name compat_network compat_gateway <<< "$compat_target"
+      IFS=$'\t' read -r _ compat_container_name compat_network compat_gateway <<< "$compat_target"
       if ! is_local_upstream_host "$compat_gateway"; then
         error "检测到的 Docker 网关 ${compat_gateway} 不是本机地址，无法作为端口发布地址。"
         return 1
@@ -3288,8 +3290,8 @@ select_shared_docker_network() {
 }
 
 connect_service_network() {
-  local selected network container is_attached index
-  local -a containers=() candidates=()
+  local selected network container index
+  local -a candidates=()
   select_shared_docker_network || return 0
   network="$SELECTED_DOCKER_NETWORK"
 
