@@ -95,9 +95,9 @@ update_manager() {
   source_url="$(cache_busted_github_raw_url "$MANAGER_SOURCE_URL")"
   info '正在下载 NPMCtl 管理菜单更新...'
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --proto '=https' --tlsv1.2 -H 'Cache-Control: no-cache' "$source_url" -o "$temp_file" || { rm -f "$temp_file"; error '下载失败。'; return 1; }
+    curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -H 'Cache-Control: no-cache' "$source_url" -o "$temp_file" || { rm -f "$temp_file"; error '下载失败。'; return 1; }
   elif command -v wget >/dev/null 2>&1; then
-    wget -qO "$temp_file" --header='Cache-Control: no-cache' "$source_url" || { rm -f "$temp_file"; error '下载失败。'; return 1; }
+    wget -qO "$temp_file" --https-only --secure-protocol=TLSv1_2 --header='Cache-Control: no-cache' "$source_url" || { rm -f "$temp_file"; error '下载失败。'; return 1; }
   else
     rm -f "$temp_file"; error '需要 curl 或 wget 才能更新。'; return 1
   fi
@@ -121,7 +121,7 @@ apt_package_available() {
 }
 
 install_compose_plugin_release() {
-  local arch="$1" plugin_arch compose_version asset temp_dir expected actual plugin_dir staged
+  local arch="$1" plugin_arch compose_version="" effective_url="" asset temp_dir expected actual plugin_dir staged
   case "$arch" in
     amd64|x86_64) plugin_arch='x86_64' ;;
     arm64|aarch64) plugin_arch='aarch64' ;;
@@ -133,11 +133,18 @@ install_compose_plugin_release() {
   command -v curl >/dev/null 2>&1 || { error '下载 Docker 官方 Compose 插件需要 curl。'; return 1; }
   command -v sha256sum >/dev/null 2>&1 || { error '缺少 sha256sum，不能验证 Compose 插件。'; return 1; }
   temp_dir="$(mktemp -d)" || return 1
-  if ! curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 2 --connect-timeout 10 \
-      https://api.github.com/repos/docker/compose/releases/latest -o "${temp_dir}/release.json"; then
-    rm -rf -- "$temp_dir"; error '无法读取 Docker Compose 官方发行版本。'; return 1
+  # Resolve latest release via HTTP redirect first to avoid unauthenticated GitHub API rate limits.
+  effective_url="$(curl -fsSLI --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 2 --connect-timeout 10 \
+    -o /dev/null -w '%{url_effective}' \
+    https://github.com/docker/compose/releases/latest 2>/dev/null || true)"
+  compose_version="$(sed -n 's|.*/releases/tag/v\{0,1\}\([0-9][0-9.]*\)$|\1|p' <<< "$effective_url" | head -n 1)"
+  if [[ ! "$compose_version" =~ ^([2-9]|[1-9][0-9]+)\.[0-9]+\.[0-9]+$ ]]; then
+    if ! curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 2 --connect-timeout 10 \
+        https://api.github.com/repos/docker/compose/releases/latest -o "${temp_dir}/release.json"; then
+      rm -rf -- "$temp_dir"; error '无法读取 Docker Compose 官方发行版本。'; return 1
+    fi
+    compose_version="$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\{0,1\}\([0-9][^"]*\)".*/\1/p' "${temp_dir}/release.json" | head -n 1)"
   fi
-  compose_version="$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\{0,1\}\([0-9][^"]*\)".*/\1/p' "${temp_dir}/release.json" | head -n 1)"
   [[ "$compose_version" =~ ^([2-9]|[1-9][0-9]+)\.[0-9]+\.[0-9]+$ ]] || {
     rm -rf -- "$temp_dir"; error 'Docker Compose 官方发行版本格式异常。'; return 1;
   }
@@ -223,14 +230,18 @@ install_docker() {
     install_docker_apt "$engine_present" || return 1
   elif command -v dnf >/dev/null 2>&1; then
     if [[ "$engine_present" == 0 ]]; then
-      if dnf install -y docker docker-compose-plugin; then :
-      elif dnf install -y moby-engine docker-compose-plugin; then :
-      else error 'Docker Engine 或 Compose v2 安装失败。请检查发行版软件源。'; return 1
+      if dnf install -y docker-ce docker-ce-cli containerd.io; then :
+      elif dnf install -y moby-engine; then :
+      elif dnf install -y docker; then :
+      else error 'Docker Engine 安装失败。请检查发行版软件源。'; return 1
       fi
-    elif ! docker compose version >/dev/null 2>&1; then
-      if dnf install -y docker-compose-plugin; then :
-      elif dnf install -y docker-compose; then :
-      else install_compose_plugin_release "$(uname -m)" || return 1
+    fi
+    if ! docker compose version >/dev/null 2>&1; then
+      if dnf install -y docker-compose-plugin && docker compose version >/dev/null 2>&1; then :
+      elif dnf install -y docker-compose && docker compose version >/dev/null 2>&1; then :
+      else
+        warn '现有软件源未提供可用的 Compose 插件，改用经过 SHA-256 校验的 Docker 官方发行文件。'
+        install_compose_plugin_release "$(uname -m)" || return 1
       fi
     fi
   else
@@ -365,12 +376,13 @@ validate_l4_routes() {
 }
 
 l4_check_host_conflicts() {
-  local routes="$1" sni host port domain file
+  local routes="$1" sni domain file
   local -a files=()
   shopt -s nullglob
   files=("$DATA_DIR"/nginx/{proxy_host,redirection_host,dead_host}/*.conf)
   shopt -u nullglob
-  while IFS=$'\t' read -r sni host port; do
+  while IFS=$'\t' read -r sni _ _ || [[ -n "$sni" ]]; do
+    [[ -n "$sni" ]] || continue
     for file in "${files[@]}"; do
       while read -r domain; do
         domain="${domain,,}"
@@ -392,14 +404,32 @@ set -Eeuo pipefail
 enabled="${L4_ENABLED:-0}"
 runtime=/opt/npmctl-l4
 custom=/data/nginx/custom
-managed_include='include /data/nginx/custom/npmctl-l4.conf; # NPMCTL L4'
+# Place the runtime stream config outside /etc/nginx/conf.d and /data/nginx so
+# NPM's IPv6 startup script (40-ipv6.sh / 50-ipv6.sh) does not comment out
+# listen [::]:443 when DISABLE_IPV6=true.
+stream_target=/etc/nginx/npmctl-l4.conf
+managed_include='include /etc/nginx/npmctl-l4.conf; # NPMCTL L4'
+if_inet6="${NPMCTL_IF_INET6_PATH:-/proc/net/if_inet6}"
+
+ipv6_kernel_ready=0
+if [[ -r "$if_inet6" ]] && grep -q . "$if_inet6" 2>/dev/null; then
+  ipv6_kernel_ready=1
+fi
+ipv6_disabled=0
+case "${DISABLE_IPV6:-}" in
+  1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]|[Oo][Nn]) ipv6_disabled=1 ;;
+esac
+adapt_ipv6=0
+if [[ "$ipv6_kernel_ready" == 1 && "$ipv6_disabled" == 0 ]]; then
+  adapt_ipv6=1
+fi
 
 adapt_file() {
   local file="$1" temporary
   temporary="$(mktemp "${file}.npmctl.XXXXXX")"
   # Restore tagged original lines first. This also makes repeated starts and
   # toggling the feature idempotent without storing obsolete image templates.
-  awk -v enabled="$enabled" '
+  awk -v enabled="$enabled" -v adapt_ipv6="$adapt_ipv6" '
     /^# NPMCTL L4 ORIGINAL / {sub(/^# NPMCTL L4 ORIGINAL /, ""); original=$0; getline; $0=original}
     /^# BEGIN NPMCTL L4 REALIP$/ {skip=1; next}
     /^# END NPMCTL L4 REALIP$/ {skip=0; next}
@@ -409,19 +439,26 @@ adapt_file() {
       line=$0
       if(enabled==1 && line ~ /^[[:space:]]*#?[[:space:]]*listen[[:space:]]+(443|\[::\]:443)([[:space:]]|;)/ && line !~ /[[:space:]](udp|quic)([[:space:]]|;)/) {
         print "# NPMCTL L4 ORIGINAL " line
-        sub(/listen[[:space:]]+\[::\]:443/, "listen [::1]:8443", line)
-        sub(/listen[[:space:]]+443/, "listen 127.0.0.1:8443", line)
-        if(line !~ /[[:space:]]proxy_protocol([[:space:]]|;)/) {
-          sub(/;/, " proxy_protocol;", line)
-        }
-        print line
-        if(!realip && line !~ /^[[:space:]]*#/) {
-          print "# BEGIN NPMCTL L4 REALIP"
-          print "  set_real_ip_from 127.0.0.1;"
-          print "  set_real_ip_from ::1;"
-          print "  real_ip_header proxy_protocol;"
-          print "# END NPMCTL L4 REALIP"
-          realip=1
+        if(line ~ /^[[:space:]]*#?[[:space:]]*listen[[:space:]]+\[::\]:443([[:space:]]|;)/ && adapt_ipv6 != 1) {
+          sub(/^[[:space:]]*#?[[:space:]]*/, "  # NPMCTL L4 IPV6 DISABLED ", line)
+          print line
+        } else {
+          sub(/listen[[:space:]]+\[::\]:443/, "listen [::1]:8443", line)
+          sub(/listen[[:space:]]+443/, "listen 127.0.0.1:8443", line)
+          if(line !~ /[[:space:]]proxy_protocol([[:space:]]|;)/) {
+            sub(/;/, " proxy_protocol;", line)
+          }
+          print line
+          if(!realip && line !~ /^[[:space:]]*#/) {
+            print "# BEGIN NPMCTL L4 REALIP"
+            print "  set_real_ip_from 127.0.0.1;"
+            if(adapt_ipv6 == 1) {
+              print "  set_real_ip_from ::1;"
+            }
+            print "  real_ip_header proxy_protocol;"
+            print "# END NPMCTL L4 REALIP"
+            realip=1
+          }
         }
       } else print line
     }
@@ -448,18 +485,22 @@ for file in /app/templates/*.conf /etc/nginx/conf.d/default.conf \
 done
 mkdir -p "$custom"
 if [[ -f "$custom/stream.conf" ]]; then
-  # Preserve all user stream configuration; remove only our exact include line.
-  sed -i '\|^include /data/nginx/custom/npmctl-l4\.conf; # NPMCTL L4$|d' "$custom/stream.conf"
+  # Preserve all user stream configuration; remove only our exact include line (and legacy path).
+  sed -i '\|^include /data/nginx/custom/npmctl-l4\.conf; # NPMCTL L4$|d; \|^include /etc/nginx/npmctl-l4\.conf; # NPMCTL L4$|d' "$custom/stream.conf"
+fi
+if [[ -f "$custom/npmctl-l4.conf" ]] && grep -Fq '# Generated by NPMCtl.' "$custom/npmctl-l4.conf"; then
+  rm -f -- "$custom/npmctl-l4.conf"
 fi
 if [[ "$enabled" == 1 ]]; then
   rm -f -- /tmp/npmctl-l4-*.sock
-  cp "$runtime/stream.conf" "$custom/npmctl-l4.conf"
-  if [[ -r /proc/net/if_inet6 ]] && grep -q . /proc/net/if_inet6 2>/dev/null && ! grep -Eq '^[[:space:]]*listen[[:space:]]+\[::\]:443;' "$custom/npmctl-l4.conf"; then
-    sed -i 's/^\([[:space:]]*listen 443;\)$/\1\n    listen [::]:443;/' "$custom/npmctl-l4.conf"
+  cp "$runtime/stream.conf" "$stream_target"
+  chmod 0644 "$stream_target"
+  if [[ "$ipv6_kernel_ready" == 1 ]] && ! grep -Eq '^[[:space:]]*listen[[:space:]]+\[::\]:443;' "$stream_target"; then
+    sed -i 's/^\([[:space:]]*listen 443;\)$/\1\n    listen [::]:443;/' "$stream_target"
   fi
   printf '\n%s\n' "$managed_include" >>"$custom/stream.conf"
 else
-  rm -f -- "$custom/npmctl-l4.conf" /tmp/npmctl-l4-*.sock
+  rm -f -- "$stream_target" /tmp/npmctl-l4-*.sock
 fi
 exec /init "$@"
 L4_ENTRYPOINT
@@ -470,7 +511,8 @@ map $ssl_preread_server_name $npmctl_l4_target {
     hostnames;
     default 127.0.0.1:8443;
 L4_STREAM
-  while IFS=$'\t' read -r sni host port; do
+  while IFS=$'\t' read -r sni _ _ || [[ -n "$sni" ]]; do
+    [[ -n "$sni" ]] || continue
     ((index+=1))
     printf '    %s unix:/tmp/npmctl-l4-%s.sock;\n' "$sni" "$index" >>"${L4_DIR}/stream.conf" || return 1
   done <"$L4_ROUTES"
@@ -486,7 +528,8 @@ server {
 }
 L4_STREAM
   index=0
-  while IFS=$'\t' read -r sni host port; do
+  while IFS=$'\t' read -r sni host port || [[ -n "$sni$host$port" ]]; do
+    [[ -n "$sni" ]] || continue
     ((index+=1))
     [[ "$host" != *:* ]] || host="[$host]"
     cat >>"${L4_DIR}/stream.conf" <<EOF || return 1
@@ -515,7 +558,8 @@ l4_wait_ready() {
 }
 
 l4_apply() {
-  local candidate="$1" enabled="$2" snapshot item mode old_image
+  local candidate="$1" enabled="$2" snapshot item mode previous_mode old_image
+  local -a extra_networks=()
   require_docker || return 1
   [[ -f "$COMPOSE_FILE" ]] || { error '请先部署 NPM。'; return 1; }
   [[ "$enabled" == 0 || "$enabled" == 1 ]] || return 1
@@ -523,11 +567,9 @@ l4_apply() {
     validate_l4_routes "$candidate" && l4_check_host_conflicts "$candidate" || return 1
   fi
   old_image="$(docker inspect --format '{{.Image}}' nginx-proxy-manager 2>/dev/null)" || { error 'NPM 容器不存在。'; return 1; }
-  mode="${3:-$(current_network_mode)}"
-  # Do not overwrite an unrelated file at our reserved custom-config path.
-  if [[ -f "${DATA_DIR}/nginx/custom/npmctl-l4.conf" ]] && ! grep -Fq '# Generated by NPMCtl.' "${DATA_DIR}/nginx/custom/npmctl-l4.conf"; then
-    error '自定义配置 npmctl-l4.conf 已被其他配置占用。'; return 1
-  fi
+  previous_mode="$(current_network_mode)"
+  mode="${3:-$previous_mode}"
+  mapfile -t extra_networks < <(npm_extra_attached_networks)
   install -d -m 0750 "$BACKUP_DIR"
   snapshot="$(mktemp -d "${BACKUP_DIR}/l4-$(timestamp).XXXXXX")" || return 1
   # Stop the backend before snapshotting, so panel writes cannot race rollback.
@@ -554,7 +596,18 @@ l4_apply() {
     docker compose up -d --force-recreate npm || exit 1
     l4_wait_ready
   ); then
-    success "443 复用已$([[ "$enabled" == 1 ]] && printf '启用' || printf '关闭（映射已保留）')。"
+    if [[ "$mode" == bridge ]] && (( ${#extra_networks[@]} > 0 )); then
+      reattach_npm_extra_networks "${extra_networks[@]}"
+    elif [[ "$mode" == host ]] && (( ${#extra_networks[@]} > 0 )); then
+      warn "已切换为 host 网络模式，原有的附加 Docker 网络（${extra_networks[*]}）不会再挂载到 NPM。"
+    fi
+    if [[ "$enabled" == 1 ]]; then
+      success '443 复用已启用。'
+    elif [[ -s "$L4_ROUTES" ]]; then
+      success '443 复用已关闭（映射已保留）。'
+    else
+      success '443 复用已关闭（已清空映射）。'
+    fi
     info "变更前配置备份：${snapshot}"
     return 0
   fi
@@ -570,6 +623,9 @@ l4_apply() {
   # An image tag may have moved; rollback must use the previous immutable image.
   printf 'services:\n  npm:\n    image: %s\n' "$old_image" >"${snapshot}/rollback-image.yml"
   if (cd "$INSTALL_DIR" && docker compose -f "$COMPOSE_FILE" -f "${snapshot}/rollback-image.yml" up -d --force-recreate npm) && l4_wait_ready; then
+    if [[ "$previous_mode" == bridge ]] && (( ${#extra_networks[@]} > 0 )); then
+      reattach_npm_extra_networks "${extra_networks[@]}"
+    fi
     warn '已恢复原部署；本次变更未应用。'
   else
     error "原部署恢复未就绪，请查看容器日志和备份：${snapshot}"
@@ -591,7 +647,10 @@ show_l4_status() {
   printf '网站和 HTTP 面板：在 NPM 中配置 Proxy Hosts 与证书。\n'
   if [[ -s "$L4_ROUTES" ]]; then
     printf '\nReality SNI 映射：\n'
-    while IFS=$'\t' read -r sni host port; do printf '  • %s → %s:%s\n' "$sni" "$host" "$port"; done <"$L4_ROUTES"
+    while IFS=$'\t' read -r sni host port || [[ -n "$sni$host$port" ]]; do
+      [[ -n "$sni" ]] || continue
+      printf '  • %s → %s:%s\n' "$sni" "$host" "$port"
+    done <"$L4_ROUTES"
   else
     printf '\n尚未保存 Reality 映射。\n'
   fi
@@ -624,7 +683,8 @@ edit_l4_routes() {
   local -a rows=()
   if [[ "$action" != add ]]; then
     [[ -s "$L4_ROUTES" ]] || { error '尚未保存映射。'; return 1; }
-    while IFS= read -r row; do
+    while IFS= read -r row || [[ -n "$row" ]]; do
+      [[ -n "$row" ]] || continue
       rows+=("$row"); ((index+=1))
       printf '  %d. %s\n' "$index" "$row"
     done <"$L4_ROUTES"
@@ -648,13 +708,23 @@ edit_l4_routes() {
     read -r -p "后端端口 [${port:-}]：" row || return 0; port="${row:-${port:-}}"
   fi
   candidate="$(mktemp)" || return 1
-  [[ ! -f "$L4_ROUTES" ]] || cat "$L4_ROUTES" >"$candidate"
+  [[ ! -f "$L4_ROUTES" ]] || awk 'NF {print}' "$L4_ROUTES" >"$candidate"
   if [[ "$action" != add ]]; then
     awk -v row="$choice" 'NR!=row' "$candidate" >"${candidate}.new" && mv "${candidate}.new" "$candidate"
   fi
   [[ "$action" == delete ]] || printf '%s\t%s\t%s\n' "$sni" "$host" "$port" >>"$candidate"
   if [[ "$action" == delete && ! -s "$candidate" ]]; then
-    :
+    if l4_enabled; then
+      if confirm_action '删除最后一条映射将同时关闭 443 复用并恢复 HTTPS 直连，确认继续？'; then
+        l4_apply "$candidate" 0
+      fi
+    elif confirm_action '确认删除最后一条已保存的 Reality 映射？'; then
+      [[ ! -f "$L4_ROUTES" ]] || backup_file "$L4_ROUTES" 'l4-routes'
+      rm -f -- "$L4_ROUTES"
+      success '已清空保存的 Reality 映射。'
+    fi
+    rm -f -- "$candidate"
+    return 0
   elif ! validate_l4_routes "$candidate" || ! l4_check_host_conflicts "$candidate"; then
     rm -f -- "$candidate"; return 1
   fi
@@ -792,8 +862,37 @@ port_conflicts() {
   done
 }
 
+npm_extra_attached_networks() {
+  local project default_network net
+  docker inspect nginx-proxy-manager >/dev/null 2>&1 || return 0
+  project="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}' nginx-proxy-manager 2>/dev/null || true)"
+  default_network="${project:-npmctl}_default"
+  while IFS= read -r net; do
+    [[ "$net" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || continue
+    [[ "$net" != "$default_network" && "$net" != "npmctl_default" && "$net" != "host" && "$net" != "none" ]] || continue
+    printf '%s\n' "$net"
+  done < <(docker_container_network_names nginx-proxy-manager)
+}
+
+reattach_npm_extra_networks() {
+  local net
+  for net in "$@"; do
+    [[ -n "$net" ]] || continue
+    if docker network inspect "$net" >/dev/null 2>&1; then
+      if ! docker_container_has_network nginx-proxy-manager "$net"; then
+        if docker network connect "$net" nginx-proxy-manager >/dev/null 2>&1; then
+          info "已重新连接附加 Docker 网络：${net}。"
+        else
+          warn "未能自动重新连接附加 Docker 网络：${net}，请在“网关设置”中手动连接。"
+        fi
+      fi
+    fi
+  done
+}
+
 deploy_npm() {
-  local mode="$1" previous_mode='' first_deploy=0
+  local mode="$1" previous_mode='' first_deploy=0 is_update=0 old_image='' rollback_dir=''
+  local -a extra_networks=()
   require_docker || return 1
   [[ "$mode" == bridge || "$mode" == host ]] || { error '网络模式必须为桥接网络（bridge）或宿主机网络（host）。'; return 1; }
   [[ "$mode" != host || "$(uname -s)" == Linux ]] || { error '宿主机网络（host）仅支持 Linux Docker。'; return 1; }
@@ -802,39 +901,95 @@ deploy_npm() {
     warn '宿主机网络（host）会让 NPM 使用宿主机网络；上游可填写 127.0.0.1:端口。'
     warn 'Docker Compose 不会使用 ports 映射；80、81、443 必须由 NPM 独占。复用时还会使用回环端口 8443。'
   else
-    info '桥接网络（bridge）采用官方默认端口映射：80:80、81:81、443:443。'
+    info '桥接网络（bridge）端口映射：80:80、127.0.0.1:81:81（管理面板仅绑定本机回环）、443:443。'
   fi
   port_conflicts
   if [[ -f "$COMPOSE_FILE" ]]; then
-    confirm_action "确认将网络模式从 ${previous_mode} 切换为 ${mode} 并重建 NPM 容器？" || { info '已取消。'; return 0; }
+    if [[ "$previous_mode" == "$mode" ]]; then
+      is_update=1
+      confirm_action "确认拉取最新镜像并以 ${mode} 网络模式更新重建 NPM 容器？" || { info '已取消。'; return 0; }
+    else
+      confirm_action "确认将网络模式从 ${previous_mode} 切换为 ${mode} 并重建 NPM 容器？" || { info '已取消。'; return 0; }
+    fi
+    old_image="$(docker inspect --format '{{.Image}}' nginx-proxy-manager 2>/dev/null || true)"
+    mapfile -t extra_networks < <(npm_extra_attached_networks)
+    if (( is_update == 1 )); then
+      info "正在拉取最新镜像 ${NPM_IMAGE}..."
+      if ! docker pull "$NPM_IMAGE"; then
+        error "拉取镜像 ${NPM_IMAGE} 失败，未停止或修改当前部署。"
+        return 1
+      fi
+    fi
     backup_deployment_files
     if [[ -f "${L4_DIR}/entrypoint.sh" ]] || l4_enabled; then
       l4_apply "$L4_ROUTES" "$(l4_enabled && printf 1 || printf 0)" "$mode"
       return $?
     fi
-    (cd "$INSTALL_DIR" && docker compose down) || { error '停止旧容器失败，未修改配置。'; return 1; }
+    install -d -m 0750 "$BACKUP_DIR" || return 1
+    rollback_dir="$(mktemp -d "${BACKUP_DIR}/.deploy-rollback.XXXXXX")" || return 1
+    cp -a -- "$COMPOSE_FILE" "${rollback_dir}/compose.yml" || { rm -rf -- "$rollback_dir"; return 1; }
+    [[ ! -f "$CONFIG_FILE" ]] || cp -a -- "$CONFIG_FILE" "${rollback_dir}/.env" || { rm -rf -- "$rollback_dir"; return 1; }
+    (cd "$INSTALL_DIR" && docker compose down) || { rm -rf -- "$rollback_dir"; error '停止旧容器失败，未修改配置。'; return 1; }
   else
     confirm_action "确认以 ${mode} 网络模式部署 Nginx Proxy Manager？" || { info '已取消。'; return 0; }
     [[ -f "${DATA_DIR}/database.sqlite" ]] || first_deploy=1
   fi
   write_compose_file "$mode"
-  if (cd "$INSTALL_DIR" && docker compose config >/dev/null && docker compose up -d); then
+  if (cd "$INSTALL_DIR" && docker compose config -q && docker compose up -d --force-recreate npm); then
+    [[ -z "$rollback_dir" ]] || rm -rf -- "$rollback_dir"
+    if [[ "$mode" == bridge ]] && (( ${#extra_networks[@]} > 0 )); then
+      reattach_npm_extra_networks "${extra_networks[@]}"
+    elif [[ "$mode" == host ]] && (( ${#extra_networks[@]} > 0 )); then
+      warn "已切换为 host 网络模式，原有的附加 Docker 网络（${extra_networks[*]}）不会再挂载到 NPM。"
+    fi
     success "Nginx Proxy Manager 已以 $(localize_network_mode "$mode") 启动。"
     if [[ "$mode" == host ]]; then
-      info '管理地址：http://服务器IP:81；为原生后端填写 127.0.0.1:端口。'
+      info '管理地址：http://服务器IP:81（请通过防火墙限制 81 端口访问来源）；为原生后端填写 127.0.0.1:端口。'
     else
-      info '管理地址：http://服务器IP:81；容器化后端优先通过共享 Docker 网络访问。'
+      info '管理面板仅绑定本机回环 127.0.0.1:81（可通过 SSH 隧道 ssh -L 81:127.0.0.1:81 user@服务器IP 访问 http://127.0.0.1:81，或配置反代）；容器化后端优先通过共享 Docker 网络访问。'
     fi
-    (( first_deploy == 0 )) || show_initial_account_guidance
+    (( first_deploy == 0 )) || show_initial_account_guidance "$mode"
   else
-    error 'NPM 启动失败。已保留部署文件备份；请查看日志并检查端口占用。'
+    error 'NPM 启动失败。'
+    if [[ -n "$rollback_dir" && -f "${rollback_dir}/compose.yml" ]]; then
+      warn '正在自动恢复变更前的 Compose 配置与原镜像...'
+      cp -a -- "${rollback_dir}/compose.yml" "$COMPOSE_FILE" || true
+      [[ ! -f "${rollback_dir}/.env" ]] || cp -a -- "${rollback_dir}/.env" "$CONFIG_FILE" || true
+      if [[ -n "$old_image" ]]; then
+        printf 'services:\n  npm:\n    image: %s\n' "$old_image" >"${rollback_dir}/rollback-image.yml"
+        if (cd "$INSTALL_DIR" && docker compose -f "$COMPOSE_FILE" -f "${rollback_dir}/rollback-image.yml" up -d --force-recreate npm); then
+          if [[ "$previous_mode" == bridge ]] && (( ${#extra_networks[@]} > 0 )); then
+            reattach_npm_extra_networks "${extra_networks[@]}"
+          fi
+          warn '已恢复原部署与镜像；本次变更未应用。'
+        else
+          error '自动恢复原部署失败，请检查容器日志与 /var/backups/npmctl 中的备份。'
+        fi
+      elif (cd "$INSTALL_DIR" && docker compose up -d --force-recreate npm); then
+        if [[ "$previous_mode" == bridge ]] && (( ${#extra_networks[@]} > 0 )); then
+          reattach_npm_extra_networks "${extra_networks[@]}"
+        fi
+        warn '已恢复原部署配置；本次变更未应用。'
+      else
+        error '自动恢复原部署失败，请检查容器日志与 /var/backups/npmctl 中的备份。'
+      fi
+      rm -rf -- "$rollback_dir"
+    else
+      error '已保留部署文件备份；请查看日志并检查端口占用。'
+    fi
     return 1
   fi
 }
 
 show_initial_account_guidance() {
+  local mode="${1:-bridge}"
   printf '\n%s首次登录提示%s\n' "$BOLD" "$RESET"
-  printf '请在浏览器打开：http://服务器IP:81\n'
+  if [[ "$mode" == host ]]; then
+    printf '请在浏览器打开：http://服务器IP:81（host 模式下请通过防火墙限制 81 端口访问来源）\n'
+  else
+    printf 'bridge 模式下管理面板默认仅绑定宿主机回环 127.0.0.1:81。\n'
+    printf '可通过 SSH 隧道访问：ssh -L 81:127.0.0.1:81 user@服务器IP，随后在浏览器打开 http://127.0.0.1:81（或为其配置反代）。\n'
+  fi
   printf '当前新版 Nginx Proxy Manager 首次启动会显示“创建管理员账户”页面。\n'
   printf '填写姓名、邮箱和新密码即可；没有应由 NPMCtl 显示的固定默认账号或密码。\n'
   warn '请妥善保存管理员密码。NPMCtl 不保存、显示或修改 NPM 用户凭据。'
@@ -881,6 +1036,7 @@ show_logs() {
 }
 
 show_listeners() {
+  local name state ports
   printf '\n%sNPM 端口与 Docker 映射%s\n' "$BOLD" "$RESET"
   command -v ss >/dev/null 2>&1 && ss -ltnp 2>/dev/null | sed -n '1p;/docker-proxy/p;/:80 /p;/:81 /p;/:443 /p' || warn '未找到 ss。'
   if command -v docker >/dev/null 2>&1; then
@@ -893,9 +1049,10 @@ show_listeners() {
 
 backup_file() {
   local path="$1"
-  local label="${2:-$(basename "$path")}"
+  local label="${2:-}"
 
   [[ -e "$path" ]] || return 0
+  [[ -n "$label" ]] || label="$(basename -- "$path")"
   install -d -m 0750 "$BACKUP_DIR"
   cp -a -- "$path" "${BACKUP_DIR}/${label}.$(timestamp).bak"
 }
@@ -921,7 +1078,7 @@ is_local_upstream_host() {
   # combinations do not expose the bridge interface through `ip addr`.
   command -v docker >/dev/null 2>&1 || return 1
   docker network ls -q 2>/dev/null | while read -r network_id; do
-    docker network inspect --format '{{(index .IPAM.Config 0).Gateway}}' "$network_id" 2>/dev/null
+    docker network inspect --format '{{range .IPAM.Config}}{{if .Gateway}}{{println .Gateway}}{{end}}{{end}}' "$network_id" 2>/dev/null
   done | awk 'NF' | grep -Fxq "$host"
 }
 
@@ -1242,7 +1399,7 @@ docker_gateway_targets_for_container() {
 
 docker_npm_compatibility_targets() {
   local container_reference="$1"
-  local container_id container_name attached_targets default_bridge_gateway
+  local container_id container_name attached_targets default_bridge_gateway gw
 
   IFS='|' read -r container_id container_name < <(docker inspect --format '{{.Id}}|{{.Name}}' "$container_reference" 2>/dev/null)
   [[ -n "$container_id" && -n "$container_name" ]] || return 0
@@ -1250,7 +1407,13 @@ docker_npm_compatibility_targets() {
   attached_targets="$(docker_gateway_targets_for_container "$container_id")"
   [[ -z "$attached_targets" ]] || printf '%s\n' "$attached_targets"
 
-  default_bridge_gateway="$(docker network inspect --format '{{range .IPAM.Config}}{{.Gateway}}{{end}}' bridge 2>/dev/null || true)"
+  default_bridge_gateway=""
+  while IFS= read -r gw; do
+    if is_valid_ipv4 "$gw"; then
+      default_bridge_gateway="$gw"
+      break
+    fi
+  done < <(docker network inspect --format '{{range .IPAM.Config}}{{if .Gateway}}{{println .Gateway}}{{end}}{{end}}' bridge 2>/dev/null || true)
   is_valid_ipv4 "$default_bridge_gateway" || return 0
   if ! awk -F '\t' '$3 == "bridge" { found = 1 } END { exit !found }' <<< "$attached_targets"; then
     printf '%s\t%s\t%s\t%s\n' "$container_id" "$container_name" 'bridge（Docker系统默认）' "$default_bridge_gateway"
@@ -1367,21 +1530,21 @@ find_npm_gateway_targets() {
 }
 
 preferred_npm_gateway_target() {
-  local target container_id container_name network gateway
+  local target network
   local -a targets=("$@")
 
   (( ${#targets[@]} > 0 )) || return 1
   # NPMCtl creates npmctl_default. Prefer it when NPM is attached to several
   # bridge networks, then fall back to Docker's default bridge.
   for target in "${targets[@]}"; do
-    IFS=$'\t' read -r container_id container_name network gateway <<< "$target"
+    IFS=$'\t' read -r _ _ network _ <<< "$target"
     if [[ "$network" == npmctl_default ]]; then
       printf '%s\n' "$target"
       return 0
     fi
   done
   for target in "${targets[@]}"; do
-    IFS=$'\t' read -r container_id container_name network gateway <<< "$target"
+    IFS=$'\t' read -r _ _ network _ <<< "$target"
     if [[ "$network" == bridge ]]; then
       printf '%s\n' "$target"
       return 0
@@ -1547,8 +1710,15 @@ apply_kopia_listener_address() {
     backup_file "$override_path" "${unit}-listener-override"
   fi
 
-  install -d -m 0700 "$wrapper_dir" "$override_dir"
-  install -m 0700 "$temp_wrapper" "$wrapper_path"
+  local run_user run_group
+  run_user="$(systemctl show "$unit" --property=User --value 2>/dev/null || true)"
+  run_user="${run_user:-root}"
+  run_group="$(systemctl show "$unit" --property=Group --value 2>/dev/null || true)"
+  [[ -n "$run_group" ]] || run_group="$(id -gn "$run_user" 2>/dev/null || printf '%s' "$run_user")"
+
+  install -d -m 0711 "$wrapper_dir"
+  install -d -m 0755 "$override_dir"
+  install -o "$run_user" -g "$run_group" -m 0700 "$temp_wrapper" "$wrapper_path"
   install -m 0600 "$temp_override" "$override_path"
   rm -f -- "$temp_wrapper" "$temp_override"
   systemctl daemon-reload
@@ -1565,7 +1735,7 @@ apply_kopia_listener_address() {
     rm -f -- "$previous_wrapper" "$previous_override"
     success "Kopia 监听地址已更新为 ${bind_host}:${port}。"
     if [[ "$bind_host" == "127.0.0.1" ]]; then
-      info "请使用第 6 项检查对应站点，将后端服务地址同步改为 127.0.0.1。"
+      info "请检查 NPM 对应代理主机，将上游服务地址同步改为 127.0.0.1。"
     fi
     show_local_listener "$port"
     return 0
@@ -1573,7 +1743,7 @@ apply_kopia_listener_address() {
 
   error "Kopia 重启或监听验证失败，正在恢复原有启动配置。"
   if [[ "$had_wrapper" == "true" ]]; then
-    install -m 0700 "$previous_wrapper" "$wrapper_path"
+    install -o "$run_user" -g "$run_group" -m 0700 "$previous_wrapper" "$wrapper_path"
   else
     rm -f -- "$wrapper_path"
   fi
@@ -1658,8 +1828,11 @@ adopt_manual_kopia_service() {
     return 0
   }
 
-  install -d -m 0700 "$wrapper_dir"
-  install -m 0700 "$temp_wrapper" "$wrapper_path"
+  local run_group rollback_runner
+  run_group="$(id -gn "$run_user" 2>/dev/null || printf '%s' "$run_user")"
+
+  install -d -m 0711 "$wrapper_dir"
+  install -o "$run_user" -g "$run_group" -m 0700 "$temp_wrapper" "$wrapper_path"
   install -m 0644 "$temp_unit" "$unit_path"
   rm -f -- "$temp_wrapper" "$temp_unit"
   systemctl daemon-reload
@@ -1687,11 +1860,30 @@ adopt_manual_kopia_service() {
 
   error "systemd 服务启动失败，正在尝试恢复原手工启动方式。"
   systemctl stop "$unit" >/dev/null 2>&1 || true
-  "$wrapper_path" >/dev/null 2>&1 &
+  rollback_runner="$(mktemp /tmp/npmctl-kopia-rollback.XXXXXX.sh)" || rollback_runner=""
+  if [[ -n "$rollback_runner" ]]; then
+    install -o "$run_user" -g "$run_group" -m 0700 "$wrapper_path" "$rollback_runner"
+    if [[ "$run_user" == "root" ]]; then
+      setsid bash -c 'script="$1"; trap "rm -f -- \"\$script\"" EXIT; bash "$script"' _ "$rollback_runner" </dev/null >/dev/null 2>&1 &
+    elif command -v runuser >/dev/null 2>&1; then
+      setsid runuser -u "$run_user" -- bash -c 'script="$1"; trap "rm -f -- \"\$script\"" EXIT; bash "$script"' _ "$rollback_runner" </dev/null >/dev/null 2>&1 &
+    else
+      setsid su -s /bin/bash "$run_user" -c 'script="$1"; trap "rm -f -- \"\$script\"" EXIT; bash "$script"' _ "$rollback_runner" </dev/null >/dev/null 2>&1 &
+    fi
+  fi
   rm -f -- "$wrapper_path" "$unit_path"
   systemctl daemon-reload
   warn "已尝试按原命令恢复 Kopia。请使用 ss 或 npmctl 菜单确认端口监听状态。"
   return 1
+}
+
+is_kopiactl_native_web_ui_service() {
+  local unit="$1"
+
+  [[ "$unit" == "kopia-web-ui.service" ]] || return 1
+  [[ -x /usr/local/bin/kopiactl ]] || return 1
+  [[ -f /opt/kopiactl/kopiactl.env ]] || return 1
+  grep -qx 'INSTALL_MODE=native' /opt/kopiactl/kopiactl.env 2>/dev/null
 }
 
 manage_kopia_listener() {
@@ -1797,6 +1989,33 @@ manage_kopia_listener() {
     *) error "无效选项：$mode"; return 1 ;;
   esac
 
+  if is_kopiactl_native_web_ui_service "$unit"; then
+    info "检测到 KopiaCtl 管理的原生 Web UI 服务，将交由 KopiaCtl 修改监听地址并重启。"
+    confirm_action "确认将 KopiaCtl Web UI 监听地址改为 ${bind_host}:${port}？" || { info "已取消。"; return 0; }
+    if /usr/local/bin/kopiactl web-ui set-bind "$bind_host"; then
+      local attempt ready="false"
+      for ((attempt = 1; attempt <= 10; attempt++)); do
+        if generic_listener_is_listening_on "$port" "$bind_host"; then
+          ready="true"
+          break
+        fi
+        sleep 1
+      done
+      if [[ "$ready" == "true" ]]; then
+        success "KopiaCtl 原生 Web UI 监听地址已更新为 ${bind_host}:${port}。"
+        show_local_listener "$port"
+        if [[ "$mode" == "2" ]]; then
+          verify_npm_gateway_connection "$npm_container_id" "$npm_container_name" "$npm_gateway" "$port" || true
+        fi
+        return 0
+      fi
+      error "KopiaCtl 命令已执行，但未检测到预期监听地址 ${bind_host}:${port}。"
+      return 1
+    fi
+    error "KopiaCtl 未能修改 Web UI 监听地址，请先更新 KopiaCtl 后重试。"
+    return 1
+  fi
+
   warn "将为 $unit 创建 NPMCtl 管理的启动覆盖文件，并重启 Kopia 服务。"
   confirm_action "确认修改 Kopia 监听地址为 ${bind_host}:${port}？" || { info "已取消。"; return 0; }
   if apply_kopia_listener_address "$pid" "$port" "$bind_host"; then
@@ -1819,14 +2038,15 @@ generic_systemd_rollback_paths() {
 generic_listener_is_listening_on() {
   local port="$1"
   local bind_host="$2"
-  local listener
+  local listener escaped_host
 
   listener="$(local_tcp_listener_details "$port")"
   [[ -n "$listener" ]] || return 1
-  if [[ "$bind_host" == "0.0.0.0" ]]; then
-    grep -Eq "(0\\.0\\.0\\.0|\\*):${port}([^0-9]|$)" <<< "$listener"
+  if [[ "$bind_host" == "0.0.0.0" || -z "$bind_host" ]]; then
+    grep -Eq "(^|[[:space:]])(0\\.0\\.0\\.0|\\*|\\[::\\]|::):${port}([^0-9]|$)" <<< "$listener"
   else
-    grep -Fq -- "${bind_host}:${port}" <<< "$listener"
+    escaped_host="$(printf '%s' "$bind_host" | sed -e 's/[.[\*^$+?(){}|/\\]/\\&/g')"
+    grep -Eq "(^|[[:space:]])${escaped_host}:${port}([^0-9]|$)" <<< "$listener"
   fi
 }
 
@@ -1850,8 +2070,10 @@ xui_panel_port() {
 }
 
 xui_listener_ip() {
-  xui_cli "$1" -getListen 2>/dev/null \
-    | sed -n 's/^listenIP:[[:space:]]*//p' | head -n 1
+  local output
+  output="$(xui_cli "$1" -getListen 2>/dev/null || true)"
+  grep -Eq '^listenIP:' <<< "$output" || return 1
+  sed -n 's/^listenIP:[[:space:]]*\(.*[^[:space:]]\)[[:space:]]*$/\1/p; s/^listenIP:[[:space:]]*$//p' <<< "$output" | head -n 1
 }
 
 wait_for_xui_listener() {
@@ -1873,7 +2095,7 @@ apply_xui_listener_address() {
   local port="$1"
   local xui_binary="$2"
   local bind_host="$3"
-  local old_address
+  local old_address old_display old_check_host
 
   [[ "$xui_binary" == */x-ui && -x "$xui_binary" ]] || {
     error "无法确认 3X-UI CLI 程序路径，已取消修改。"
@@ -1887,12 +2109,18 @@ apply_xui_listener_address() {
     error "3X-UI 监听地址必须是有效 IPv4 地址。"
     return 1
   fi
-  old_address="$(xui_listener_ip "$xui_binary")"
-  if [[ -z "$old_address" ]] || { [[ "$old_address" != "0.0.0.0" ]] && ! is_valid_ipv4 "$old_address"; }; then
+  if ! old_address="$(xui_listener_ip "$xui_binary")"; then
+    error "无法从 3X-UI CLI 读取有效的当前监听地址，已取消修改。"
+    return 1
+  fi
+  if [[ -n "$old_address" && "$old_address" != "0.0.0.0" ]] && ! is_valid_ipv4 "$old_address"; then
     error "无法从 3X-UI CLI 读取有效的当前 IPv4 监听地址，已取消修改。"
     return 1
   fi
-  if [[ "$old_address" == "$bind_host" ]] && generic_listener_is_listening_on "$port" "$bind_host"; then
+  old_check_host="${old_address:-0.0.0.0}"
+  old_display="${old_address:-0.0.0.0（默认全部接口）}"
+  if [[ "$old_check_host" == "$bind_host" ]] && [[ -n "$old_address" || "$bind_host" == "0.0.0.0" ]] \
+      && generic_listener_is_listening_on "$port" "$bind_host"; then
     info "3X-UI 已监听 ${bind_host}:${port}，无需修改。"
     return 0
   fi
@@ -1904,12 +2132,12 @@ apply_xui_listener_address() {
     return 0
   fi
 
-  error "3X-UI 设置、重启或监听验证失败，正在恢复原监听地址 ${old_address}。"
+  error "3X-UI 设置、重启或监听验证失败，正在恢复原监听地址 ${old_display}。"
   if xui_cli "$xui_binary" -listenIP "$old_address" \
-      && systemctl restart x-ui.service && wait_for_xui_listener "$port" "$old_address"; then
-    info "已恢复 3X-UI 原监听地址 ${old_address}:${port}。"
+      && systemctl restart x-ui.service && wait_for_xui_listener "$port" "$old_check_host"; then
+    info "已恢复 3X-UI 原监听地址 ${old_display}:${port}。"
   else
-    error "恢复失败，请检查 x-ui.service 日志，并在 3X-UI 中恢复监听地址 ${old_address}。"
+    error "恢复失败，请检查 x-ui.service 日志，并在 3X-UI 中恢复监听地址 ${old_display}。"
   fi
   return 1
 }
@@ -1938,14 +2166,13 @@ manage_xui_systemd_listener() {
     error "所选端口不是 3X-UI 面板端口；订阅端口不使用此修改入口。"
     return 1
   fi
-  current_ip="$(xui_listener_ip "$xui_binary")"
-  if [[ -z "$current_ip" ]]; then
+  if ! current_ip="$(xui_listener_ip "$xui_binary")"; then
     error "无法通过 3X-UI CLI 读取当前监听地址。"
     return 1
   fi
 
   printf '\n%s3X-UI 面板监听地址%s\n' "$BOLD" "$RESET"
-  printf '当前监听：%s:%s\n' "$current_ip" "$port"
+  printf '当前监听：%s:%s\n' "${current_ip:-0.0.0.0（默认全部接口）}" "$port"
   info "使用 3X-UI 自带 CLI 修改数据库中的监听设置，不直接改写数据库文件。"
   prompt_generic_systemd_bind_host "$port" || return 0
   warn "将把 3X-UI 面板监听改为 ${GENERIC_BIND_HOST}:${port}，并重启 x-ui.service。"
@@ -2153,20 +2380,38 @@ apply_generic_systemd_listener_address() {
   cp -a -- "$config_path" "$rollback_backup"
   chown --reference="$config_path" "$temp_file"
   chmod --reference="$config_path" "$temp_file"
-  awk -v old="$old_address" -v new="$new_address" '
+  OLD_ADDR="$old_address" NEW_ADDR="$new_address" awk '
+    BEGIN {
+      old = ENVIRON["OLD_ADDR"]
+      new = ENVIRON["NEW_ADDR"]
+      old_len = length(old)
+    }
     {
-      while ((position = index($0, old)) > 0) {
-        $0 = substr($0, 1, position - 1) new substr($0, position + length(old))
+      out = ""
+      rest = $0
+      while ((position = index(rest, old)) > 0) {
+        out = out substr(rest, 1, position - 1) new
+        rest = substr(rest, position + old_len)
       }
-      print
+      print out rest
     }
   ' "$config_path" >"$temp_file"
   mv -f -- "$temp_file" "$config_path"
   printf '%s\t%s\t%s\t%s\n' "$config_path" "$rollback_backup" "$unit" "$port" >"$rollback_manifest"
   backup_file "$previous_file" "${unit}-${port}-before-listener-change"
 
-  if systemctl restart "$unit" && systemctl is-active --quiet "$unit" \
-      && generic_listener_is_listening_on "$port" "$bind_host"; then
+  local attempt listener_ready="false"
+  if systemctl restart "$unit"; then
+    for ((attempt = 1; attempt <= 10; attempt++)); do
+      if systemctl is-active --quiet "$unit" \
+          && generic_listener_is_listening_on "$port" "$bind_host"; then
+        listener_ready="true"
+        break
+      fi
+      sleep 1
+    done
+  fi
+  if [[ "$listener_ready" == "true" ]]; then
     rm -f -- "$previous_file"
     success "${unit} 监听地址已更新为 ${new_address}。"
     show_local_listener "$port"
@@ -2183,7 +2428,7 @@ apply_generic_systemd_listener_address() {
 rollback_generic_systemd_listener_address() {
   local unit="$1"
   local port="$2"
-  local rollback_manifest rollback_backup config_path saved_unit saved_port current_copy
+  local rollback_manifest rollback_backup config_path saved_unit saved_port current_copy attempt rollback_ready="false"
 
   IFS=$'\t' read -r rollback_manifest rollback_backup < <(generic_systemd_rollback_paths "$unit" "$port")
   if [[ ! -f "$rollback_manifest" ]]; then
@@ -2199,8 +2444,17 @@ rollback_generic_systemd_listener_address() {
   current_copy="$(mktemp "$(dirname "$rollback_manifest")/.${unit}-${port}.current.XXXXXX")" || return 1
   cp -a -- "$config_path" "$current_copy"
   cp -a -- "$rollback_backup" "$config_path"
-  if systemctl restart "$unit" && systemctl is-active --quiet "$unit" \
-      && [[ -n "$(local_tcp_listener_details "$port")" ]]; then
+  if systemctl restart "$unit"; then
+    for ((attempt = 1; attempt <= 10; attempt++)); do
+      if systemctl is-active --quiet "$unit" \
+          && [[ -n "$(local_tcp_listener_details "$port")" ]]; then
+        rollback_ready="true"
+        break
+      fi
+      sleep 1
+    done
+  fi
+  if [[ "$rollback_ready" == "true" ]]; then
     rm -f -- "$current_copy" "$rollback_manifest" "$rollback_backup"
     success "已恢复 ${unit} 修改前的监听配置。"
     show_local_listener "$port"
@@ -2229,7 +2483,7 @@ manage_generic_systemd_listener() {
     printf '  2. 修改应用配置中的监听地址（自动回滚）\n'
     printf '  3. 恢复上一次由 NPMCtl 修改的监听配置\n'
     printf '  0. 返回\n'
-    read -r -p "请选择 [0-3]：" mode
+    read -r -p "请选择 [0-3]：" mode || return 0
 
     case "$mode" in
     1)
@@ -2308,7 +2562,7 @@ manage_generic_systemd_listener() {
   done
 }
 
-docker_mapping_for_host_port() {
+docker_mappings_for_host_port() {
   local host_port="$1"
   local container_id container_name mappings container_port host_ip mapped_port
 
@@ -2317,11 +2571,25 @@ docker_mapping_for_host_port() {
   while IFS='|' read -r container_id container_name; do
     mappings="$(docker inspect --format '{{range $port, $bindings := .NetworkSettings.Ports}}{{range $bindings}}{{$port}}|{{.HostIp}}|{{.HostPort}}{{println}}{{end}}{{end}}' "$container_id" 2>/dev/null || true)"
     while IFS='|' read -r container_port host_ip mapped_port; do
-      [[ "$mapped_port" == "$host_port" ]] || continue
+      [[ "$container_port" == */tcp && "$mapped_port" == "$host_port" ]] || continue
       printf '%s\t%s\t%s\t%s\n' "$container_id" "$container_name" "$container_port" "$host_ip"
-      return 0
     done <<< "$mappings"
   done < <(docker ps --format '{{.ID}}|{{.Names}}' 2>/dev/null)
+}
+
+docker_mapping_for_host_port() {
+  local host_port="$1"
+  local container_id container_name container_port host_ip fallback=""
+
+  while IFS=$'\t' read -r container_id container_name container_port host_ip; do
+    [[ -n "$container_id" ]] || continue
+    if [[ "$host_ip" == "0.0.0.0" || -z "$host_ip" ]] || is_valid_ipv4 "$host_ip"; then
+      printf '%s\t%s\t%s\t%s\n' "$container_id" "$container_name" "$container_port" "${host_ip:-0.0.0.0}"
+      return 0
+    fi
+    [[ -n "$fallback" ]] || fallback="${container_id}"$'\t'"${container_name}"$'\t'"${container_port}"$'\t'"${host_ip}"
+  done < <(docker_mappings_for_host_port "$host_port")
+  [[ -n "$fallback" ]] && printf '%s\n' "$fallback"
 }
 
 docker_container_network_names() {
@@ -2379,18 +2647,20 @@ replace_compose_port_mapping() {
     error "Compose 配置文件不可读或不可写：${config_path}"
     return 1
   }
+  local escaped_host_ip
   temp_file="$(mktemp "${config_path}.npmctl.XXXXXX")" || return 1
-  if [[ "$current_host_ip" == "0.0.0.0" ]]; then
+  if [[ -z "$current_host_ip" || "$current_host_ip" == "0.0.0.0" || "$current_host_ip" == "::" ]]; then
     mapping_regex="^([[:space:]]*-[[:space:]]*[\"']?)(0\\.0\\.0\\.0:)?${host_port}:${internal_port}(/tcp)?([\"']?[[:space:]]*(#.*)?)$"
   else
-    mapping_regex="^([[:space:]]*-[[:space:]]*[\"']?)${current_host_ip}:${host_port}:${internal_port}(/tcp)?([\"']?[[:space:]]*(#.*)?)$"
+    escaped_host_ip="${current_host_ip//./\\.}"
+    mapping_regex="^([[:space:]]*-[[:space:]]*[\"']?)${escaped_host_ip}:${host_port}:${internal_port}(/tcp)?([\"']?[[:space:]]*(#.*)?)$"
   fi
 
   while IFS= read -r line || [[ -n "$line" ]]; do
     [[ "$line" =~ ^[[:space:]]*-[[:space:]]*.*\$\{ ]] && variable_mapping_detected=true
     if [[ "$line" =~ $mapping_regex ]]; then
       ((match_count += 1))
-      if [[ "$current_host_ip" == "0.0.0.0" ]]; then
+      if [[ -z "$current_host_ip" || "$current_host_ip" == "0.0.0.0" || "$current_host_ip" == "::" ]]; then
         port_suffix="${BASH_REMATCH[3]:-}"
         line_suffix="${BASH_REMATCH[4]:-}"
       else
@@ -2413,6 +2683,7 @@ replace_compose_port_mapping() {
     fi
     return 1
   fi
+  chown --reference="$config_path" "$temp_file" 2>/dev/null || true
   chmod --reference="$config_path" "$temp_file" || {
     rm -f -- "$temp_file"
     return 1
@@ -2450,16 +2721,16 @@ wait_for_docker_port_mapping() {
   local host_port="$1"
   local expected_host="$2"
   local expected_container_port="$3"
-  local mapping container_id container_name container_port mapped_host attempt
+  local container_id container_name container_port mapped_host attempt
 
   for ((attempt = 1; attempt <= 10; attempt++)); do
-    mapping="$(docker_mapping_for_host_port "$host_port" || true)"
-    if [[ -n "$mapping" ]]; then
-      IFS=$'\t' read -r container_id container_name container_port mapped_host <<< "$mapping"
+    while IFS=$'\t' read -r container_id container_name container_port mapped_host; do
+      [[ -n "$container_id" ]] || continue
+      mapped_host="${mapped_host:-0.0.0.0}"
       if [[ "$mapped_host" == "$expected_host" && "$container_port" == "$expected_container_port" ]]; then
         return 0
       fi
-    fi
+    done < <(docker_mappings_for_host_port "$host_port")
     sleep 1
   done
   return 1
@@ -2732,7 +3003,7 @@ show_docker_mapping_plan() {
         printf '\n检测到多个 NPM Docker 网络网关（回车使用推荐项）：\n'
         for ((i = 0; i < ${#compat_targets[@]}; i++)); do
           IFS=$'\t' read -r compat_container_id compat_container_name compat_network compat_gateway <<< "${compat_targets[$i]}"
-          if [[ "$compat_targets[$i]" == "$compat_target" ]]; then
+          if [[ "${compat_targets[$i]}" == "$compat_target" ]]; then
             preferred_index=$((i + 1))
           if [[ "$compat_network" == bridge* ]]; then
             printf '  %d. 容器 %s，Docker 系统默认 bridge 网络，网关 %s [推荐]\n' "$((i + 1))" "$compat_container_name" "$compat_gateway"
@@ -2989,88 +3260,6 @@ show_docker_default_bridge_network() {
   fi
 }
 
-show_all_gateway_services() {
-  local network_id network_name driver gateway containers
-  local found=0
-  printf '\n%sDocker 网关与容器服务%s\n' "$BOLD" "$RESET"
-  while IFS= read -r network_id; do
-    [[ -n "$network_id" ]] || continue
-    found=1
-    network_name="$(docker network inspect --format '{{.Name}}' "$network_id" 2>/dev/null || true)"
-    driver="$(docker network inspect --format '{{.Driver}}' "$network_id" 2>/dev/null || true)"
-    gateway="$(docker network inspect --format '{{range .IPAM.Config}}{{.Gateway}}{{end}}' "$network_id" 2>/dev/null || true)"
-    containers="$(docker network inspect --format '{{range $id, $container := .Containers}}{{$container.Name}} ({{$container.IPv4Address}}); {{end}}' "$network_id" 2>/dev/null || true)"
-    printf '\n网络：%s\n' "${network_name:-未知}"
-    printf '驱动：%s\n' "${driver:-未知}"
-    printf '网关：%s\n' "${gateway:--}"
-    if [[ -n "$containers" ]]; then
-      printf '容器服务：%s\n' "$containers"
-    else
-      printf '容器服务：无\n'
-    fi
-  done < <(docker network ls -q 2>/dev/null)
-  ((found == 1)) || warn '未找到 Docker 网络。'
-}
-
-show_one_container_network_path() {
-  local container="$1" mode networks ports network ip gateway
-  printf '\n%s服务：%s%s\n' "$BOLD" "$container" "$RESET"
-  mode="$(docker inspect --format '{{.HostConfig.NetworkMode}}' "$container" 2>/dev/null || true)"
-  printf '网络模式：%s\n' "${mode:--}"
-  networks="$(docker inspect --format '{{range $name, $network := .NetworkSettings.Networks}}{{$name}}|{{$network.IPAddress}}|{{$network.Gateway}}{{"\n"}}{{end}}' "$container" 2>/dev/null || true)"
-  if [[ -n "$networks" ]]; then
-    printf '加入的网络：\n'
-    while IFS='|' read -r network ip gateway; do
-      [[ -n "$network" ]] || continue
-      printf '  %s：容器 IP %s，网关 %s\n' "$network" "${ip:--}" "${gateway:--}"
-      if [[ -n "$gateway" ]]; then
-        printf '    路径：容器 %s → %s → 网关 %s → 宿主机/外部网络\n' "${ip:--}" "$network" "$gateway"
-      else
-        printf '    路径：容器 → %s（该网络没有可用的 Docker 网关）\n' "$network"
-      fi
-    done <<< "$networks"
-  elif [[ "$mode" == host ]]; then
-    printf '加入的网络：host（与宿主机共享网络命名空间）\n'
-    printf '路径：容器服务 ↔ 宿主机网络，不经过 Docker bridge 网关。\n'
-  else
-    printf '加入的网络：无\n'
-  fi
-  ports="$(docker port "$container" 2>/dev/null || true)"
-  if [[ -n "$ports" ]]; then
-    printf '宿主机端口中转：\n'
-    while IFS= read -r port; do
-      [[ -n "$port" ]] || continue
-      printf '  %s\n' "$port"
-    done <<< "$ports"
-    printf '路径：外部/宿主机地址 → docker-proxy（如存在）→ 容器端口。\n'
-  else
-    printf '宿主机端口中转：无 Docker ports 发布。\n'
-  fi
-}
-
-show_container_network_paths() {
-  local selected container index
-  local -a containers=()
-  mapfile -t containers < <(docker ps -a --format '{{.Names}}' 2>/dev/null)
-  ((${#containers[@]} > 0)) || { warn '未找到 Docker 容器。'; return 0; }
-
-  printf '\n%s服务网络与中转路径%s\n' "$BOLD" "$RESET"
-  printf '选择具体服务查看其网络、网关和端口中转；直接回车查看全部服务。\n'
-  for index in "${!containers[@]}"; do
-    printf '  %d. %s\n' "$((index + 1))" "${containers[$index]}"
-  done
-  read -r -p "请选择 [1-${#containers[@]}，回车查看全部，0取消]：" selected || return 0
-  [[ "$selected" == 0 ]] && return 0
-  if [[ -z "$selected" ]]; then
-    for container in "${containers[@]}"; do
-      show_one_container_network_path "$container"
-    done
-    return 0
-  fi
-  [[ "$selected" =~ ^[0-9]+$ ]] && ((selected >= 1 && selected <= ${#containers[@]})) || { error '无效选项。'; return 1; }
-  show_one_container_network_path "${containers[$((selected - 1))]}"
-}
-
 select_shared_docker_network() {
   local selected network driver gateway members member_count index
   local -a networks=()
@@ -3085,7 +3274,7 @@ select_shared_docker_network() {
   for index in "${!networks[@]}"; do
     network="${networks[$index]}"
     driver="$(docker network inspect --format '{{.Driver}}' "$network" 2>/dev/null || printf '%s' '未知')"
-    gateway="$(docker network inspect --format '{{range .IPAM.Config}}{{.Gateway}}{{end}}' "$network" 2>/dev/null || true)"
+    gateway="$(docker network inspect --format '{{range .IPAM.Config}}{{println .Gateway}}{{end}}' "$network" 2>/dev/null | awk 'NF' | paste -sd ', ' - || true)"
     members="$(docker network inspect --format '{{range $id, $container := .Containers}}{{$container.Name}}{{"\n"}}{{end}}' "$network" 2>/dev/null || true)"
     member_count=0
     [[ -z "$members" ]] || member_count="$(printf '%s\n' "$members" | awk 'NF { count++ } END { print count + 0 }')"
@@ -3208,35 +3397,43 @@ GUIDE
 }
 
 backup_data() {
-  local archive item staging db_src
+  local archive tmp_archive item staging db_src
   local -a backup_items=()
   [[ -d "$INSTALL_DIR" ]] || { error '尚未创建 NPM 部署。'; return 1; }
   for item in data letsencrypt compose.yml .env l4; do
     [[ -e "${INSTALL_DIR}/${item}" ]] && backup_items+=("$item")
   done
   (( ${#backup_items[@]} > 0 )) || { error '没有可备份的 NPM 数据或配置。'; return 1; }
-  install -d -m 0750 "$BACKUP_DIR"
+  install -d -m 0700 "$BACKUP_DIR"
   archive="${BACKUP_DIR}/npmctl-data.$(timestamp).tar.gz"
   confirm_action "确认创建数据备份 ${archive}？" || { info '已取消。'; return 0; }
-  staging="$(mktemp -d)" || return 1
+  staging="$(mktemp -d "${BACKUP_DIR}/.npmctl-stage.XXXXXX")" || return 1
+  tmp_archive="${archive}.tmp.$$"
   db_src="${INSTALL_DIR}/data/database.sqlite"
   if (
+    set -uo pipefail
     umask 077
+    trap 'rm -rf -- "$staging" "$tmp_archive"' EXIT INT TERM
     for item in "${backup_items[@]}"; do
-      cp -a "${INSTALL_DIR}/${item}" "${staging}/${item}"
+      cp -a "${INSTALL_DIR}/${item}" "${staging}/${item}" || exit 1
     done
-    if [[ -f "$db_src" ]] && command -v sqlite3 >/dev/null 2>&1; then
-      rm -f -- "${staging}/data/database.sqlite" "${staging}/data/database.sqlite-wal" "${staging}/data/database.sqlite-shm"
-      sqlite3 "$db_src" ".timeout 10000" ".backup '${staging}/data/database.sqlite'"
+    if [[ -f "$db_src" ]]; then
+      if command -v sqlite3 >/dev/null 2>&1; then
+        rm -f -- "${staging}/data/database.sqlite" "${staging}/data/database.sqlite-wal" "${staging}/data/database.sqlite-shm" || exit 1
+        sqlite3 "$db_src" ".timeout 10000" ".backup '${staging}/data/database.sqlite'" || exit 1
+      else
+        warn '宿主机未安装 sqlite3，本次将直接复制 database.sqlite（建议先安装 sqlite3 或短暂停机备份以确保一致性）。'
+      fi
     fi
-    tar -C "$staging" -czf "$archive" "${backup_items[@]}"
-    chmod 0600 "$archive"
-  ); then
+    tar -C "$staging" -czf "$tmp_archive" "${backup_items[@]}" || exit 1
+    chmod 0600 "$tmp_archive" || exit 1
+    mv -f -- "$tmp_archive" "$archive" || exit 1
     rm -rf -- "$staging"
+    trap - EXIT INT TERM
+  ); then
     success "备份完成：${archive}"
   else
-    rm -rf -- "$staging"
-    rm -f -- "$archive"
+    rm -rf -- "$staging" "$tmp_archive"
     error '备份失败。'
     return 1
   fi
@@ -3249,7 +3446,7 @@ uninstall_menu() {
   printf '  3. 完全卸载 NPM 与 NPMCtl（删除数据、证书和备份）\n'
   printf '  4. 完全卸载 Docker 与 Compose（删除所有 Docker 资源和运行时数据）\n'
   printf '  0. 返回\n'
-  read -r -p '请选择 [0-4]：' choice
+  read -r -p '请选择 [0-4]：' choice || return 0
   case "$choice" in
     1)
       require_docker || return 1
@@ -3259,9 +3456,10 @@ uninstall_menu() {
       ;;
     2)
       confirm_action '确认删除 npmctl 管理入口？' || return 0
-      rm -f "$MANAGER_COMMAND" "$MANAGER_SCRIPT"
+      rm -f -- "$MANAGER_COMMAND" "$MANAGER_SCRIPT"
       rmdir "$MANAGER_DIR" 2>/dev/null || true
       success 'NPMCtl 管理入口已删除。'
+      exit 0
       ;;
     3)
       warn '此操作会永久删除 NPM 容器、NPMCtl、/opt/npmctl 中的数据与证书，以及 /var/backups/npmctl。'
@@ -3274,10 +3472,10 @@ uninstall_menu() {
         fi
         docker image rm "$NPM_IMAGE" 2>/dev/null || true
       fi
-      rm -rf -- "$INSTALL_DIR" "$BACKUP_DIR"
-      rm -f -- "$MANAGER_COMMAND" "$MANAGER_SCRIPT"
-      rmdir "$MANAGER_DIR" 2>/dev/null || true
+      rm -rf -- "$INSTALL_DIR" "$BACKUP_DIR" "$MANAGER_DIR"
+      rm -f -- "$MANAGER_COMMAND"
       success 'Nginx Proxy Manager、NPMCtl、运行数据和备份已完全删除。'
+      exit 0
       ;;
     4)
       uninstall_docker

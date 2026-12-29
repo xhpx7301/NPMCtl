@@ -65,7 +65,7 @@ def main():
         for name, value in {"INSTALL_DIR": deployment, "BACKUP_DIR": backups, "NPM_IMAGE": IMAGE}.items():
             source = re.sub(rf'^readonly {name}=.*$', f'readonly {name}="{value}"', source, flags=re.M)
         for port in (80, 81, 443):
-            source = source.replace(f'"{port}:{port}"', f'"127.0.0.1:0:{port}"')
+            source = re.sub(rf'"(?:127\.0\.0\.1:)?{port}:{port}"', f'"127.0.0.1:0:{port}"', source)
         # Keep this offline test independent of NPM's optional CDN range fetch.
         source = source.replace('      DISABLE_IPV6: "true"', '      DISABLE_IPV6: "true"\n      IP_RANGES_FETCH_ENABLED: "false"')
         # Host TCP 80 may belong to another app. Move only the test image's HTTP
@@ -118,6 +118,13 @@ for (const port of [15443,25443]) tls.createServer(options,s=>s.once('data',()=>
             template = run("docker", "exec", NAME, "cat", "/app/templates/_listen.conf").stdout
             assert "listen 127.0.0.1:8443 ssl proxy_protocol;" in template
             assert "real_ip_header proxy_protocol;" in template
+            assert "listen [::1]:8443" not in template, template
+            # Runtime stream config lives outside NPM's IPv6 rewrite folders so
+            # IPv6 stream listening survives DISABLE_IPV6=true when kernel IPv6 exists.
+            stream_conf = run("docker", "exec", NAME, "cat", "/etc/nginx/npmctl-l4.conf").stdout
+            has_ipv6 = run("docker", "exec", NAME, "sh", "-c", "grep -q . /proc/net/if_inet6 2>/dev/null", check=False).returncode == 0
+            if has_ipv6:
+                assert "    listen [::]:443;" in stream_conf, stream_conf
             bash('cd "$INSTALL_DIR"\ndocker compose up -d --force-recreate npm\nl4_wait_ready')
             backends()
             verify(port())

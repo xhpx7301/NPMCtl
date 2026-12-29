@@ -4,7 +4,8 @@
 set -Eeuo pipefail
 
 readonly SOURCE_URL="${NPMCTL_SOURCE_URL:-https://raw.githubusercontent.com/xhpx7301/NPMCtl/main/npmctl.sh}"
-readonly TEMP_DIR="$(mktemp -d)"
+TEMP_DIR="$(mktemp -d)"
+readonly TEMP_DIR
 readonly MANAGER_SCRIPT="${TEMP_DIR}/npmctl.sh"
 
 cleanup() {
@@ -27,9 +28,9 @@ download_manager() {
   local download_url
   download_url="$(cache_busted_github_raw_url "$SOURCE_URL")"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --proto '=https' --tlsv1.2 -H 'Cache-Control: no-cache' "$download_url" -o "$MANAGER_SCRIPT"
+    curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -H 'Cache-Control: no-cache' "$download_url" -o "$MANAGER_SCRIPT"
   elif command -v wget >/dev/null 2>&1; then
-    wget -qO "$MANAGER_SCRIPT" --header='Cache-Control: no-cache' "$download_url"
+    wget -qO "$MANAGER_SCRIPT" --https-only --secure-protocol=TLSv1_2 --header='Cache-Control: no-cache' "$download_url"
   else
     printf '需要 curl 或 wget 才能下载安装程序。\n' >&2
     exit 1

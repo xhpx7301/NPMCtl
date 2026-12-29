@@ -212,6 +212,45 @@ done
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual((fake / "data/nginx/proxy_host/1.conf").read_text(), fixture)
 
+    def test_backup_data_fails_when_sqlite3_backup_errors(self):
+        result = self.bash('''
+install -d "$INSTALL_DIR/data"
+printf 'not-a-valid-db' >"$INSTALL_DIR/data/database.sqlite"
+confirm_action() { return 0; }
+sqlite3() { return 1; }
+backup_data
+''', ok=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(list((self.root / "backups").glob("npmctl-data.*.tar.gz")), [])
+
+    def test_generic_systemd_listener_replace_handles_substring_without_loop(self):
+        self.bash('''
+cfg="$INSTALL_DIR/app.conf"
+install -d "$INSTALL_DIR"
+printf 'listen_addr = :8080\n' >"$cfg"
+systemctl() { return 0; }
+generic_listener_is_listening_on() { return 0; }
+show_local_listener() { :; }
+sleep() { :; }
+apply_generic_systemd_listener_address demo.service 8080 "$cfg" ':8080' 127.0.0.1
+[[ "$(cat "$cfg")" == 'listen_addr = 127.0.0.1:8080' ]] || exit 1
+''')
+
+    def test_docker_mapping_filters_udp_and_prefers_ipv4_on_dual_stack(self):
+        self.bash('''
+docker() {
+  case "$1" in
+    info) return 0 ;;
+    ps) printf 'cid1|demo\n' ;;
+    inspect)
+      printf '8080/udp|0.0.0.0|8080\n8080/tcp|::|8080\n8080/tcp|0.0.0.0|8080\n'
+      ;;
+  esac
+}
+out="$(docker_mapping_for_host_port 8080)"
+[[ "$out" == $'cid1\\tdemo\\t8080/tcp\\t0.0.0.0' ]] || { printf 'got: %q\n' "$out"; exit 1; }
+''')
+
     def test_failed_application_restores_files_and_previous_image(self):
         self.bash('''
 write_compose_file bridge

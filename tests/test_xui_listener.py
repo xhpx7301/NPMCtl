@@ -158,6 +158,26 @@ local_service_listener_assistant <<<38787
         self.assertEqual(self.state.read_text().strip(), "127.0.0.1")
         self.assertFalse(self.calls.exists())
 
+    def test_empty_default_listen_ip_updates_and_rolls_back_cleanly(self):
+        self.state.write_text("\n")
+        result = self.apply('"127.0.0.1"')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.state.read_text().strip(), "127.0.0.1")
+
+        self.state.write_text("\n")
+        self.calls.unlink(missing_ok=True)
+        script = (
+            'source "$LIBRARY"\n'
+            + STUBS.replace(
+                '[[ "$(cat "$XUI_STATE")" == "$2" ]]',
+                'state="$(cat "$XUI_STATE")"; [[ "${state:-0.0.0.0}" == "$2" ]]',
+            )
+            + '\napply_xui_listener_address 38787 "$XUI_BINARY" "172.18.0.1"\n'
+        )
+        failed = self.bash(script, FAIL_BIND_ADDRESS="172.18.0.1")
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertEqual(self.state.read_text().strip(), "")
+
 
 if __name__ == "__main__":
     unittest.main()
